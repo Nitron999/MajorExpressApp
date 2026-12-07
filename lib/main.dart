@@ -1737,87 +1737,160 @@ def main():
                 pass
 
             print('-> Перехожу к созданию накладной...')
-            page.locator('span').filter(has_text='Создать накладную').click()
+            create_wb_btn = page.locator('span, a, button').filter(has_text='Создать накладную').first
+            create_wb_btn.wait_for(state='visible', timeout=15000)
+            create_wb_btn.click()
             page.wait_for_load_state('networkidle')
+            page.wait_for_timeout(1500)
 
-            page.get_by_role('button', name='Сохранить накладную').click()
-            page.wait_for_load_state('networkidle')
-
-            print('-> Жду подготовку PDF на сервере...')
-            page.wait_for_timeout(3000)
-
-            # Пытаемся вытащить трек со страницы накладной
-            track_num = ''
+            # 7. Надёжное сохранение накладной с проверкой, что пропало "Появится после сохранения"
+            save_btn = page.get_by_role('button', name='Сохранить накладную').first
             try:
-                body_text = page.inner_text('body')
-                track_num = extract_track(body_text)
+                save_btn.wait_for(state='visible', timeout=15000)
             except Exception:
-                pass
+                save_btn = page.locator("button:has-text('Сохранить накладную'), input[value*='Сохранить накладную'], span:has-text('Сохранить накладную')").first
+                save_btn.wait_for(state='visible', timeout=15000)
 
-            print('-> Включаю перехват PDF-потока и нажимаю Печать...')
-            pdf_captured = []
-
-            def intercept_pdf(route):
+            saved_ok = False
+            track_num = ''
+            for attempt in range(1, 4):
+                print(f'-> Нажимаю Сохранить накладную (попытка {attempt})...')
                 try:
-                    resp = route.fetch()
+                    save_btn.scroll_into_view_if_needed()
+                    page.wait_for_timeout(400)
+                    if attempt == 1:
+                        save_btn.click(timeout=5000)
+                    elif attempt == 2:
+                        save_btn.click(force=True, timeout=5000)
+                    else:
+                        save_btn.evaluate("el => el.click()")
+                except Exception as e_click:
+                    print(f'   [клик не сработал]: {e_click}')
+
+                # Ждём до 8 секунд, пока сервер сохранит накладную и присвоит номер
+                for _ in range(16):
+                    page.wait_for_timeout(500)
+                    try:
+                        body_text = page.inner_text('body')
+                        t_found = extract_track(body_text)
+                        if t_found:
+                            track_num = t_found
+                        if 'появится после сохранения' not in body_text.lower():
+                            saved_ok = True
+                            break
+                    except Exception:
+                        pass
+                if saved_ok:
+                    print(f'-> Накладная сохранена! Трек: {track_num or "определяется..."}')
+                    break
+                print('-> Накладная ещё не сохранилась, повторяю клик...')
+                page.wait_for_timeout(1000)
+
+            page.wait_for_load_state('networkidle')
+            page.wait_for_timeout(1500)
+
+            if not track_num:
+                try:
+                    track_num = extract_track(page.inner_text('body'))
+                except Exception:
+                    pass
+
+            # 8. Лёгкий перехват PDF (response + download во всех вкладках) и печать
+            print('-> Нажимаю Печать и ловлю PDF...')
+            pdf_temp_path = os.path.join(tempfile.gettempdir(), f'major_{track_num or "doc"}_{int(time.time())}.pdf')
+            pdf_saved = [False]
+            captured_track = [track_num]
+
+            def handle_response(resp):
+                if pdf_saved[0]:
+                    return
+                try:
                     ct = (resp.headers.get('content-type') or '').lower()
-                    body = resp.body()
-                    if body and (body[:4] == b'%PDF' or 'application/pdf' in ct):
-                        cd = resp.headers.get('content-disposition') or ''
-                        pdf_captured.append((body, route.request.url, cd))
-                    route.fulfill(response=resp)
+                    url_low = (resp.url or '').lower()
+                    if 'pdf' in ct or url_low.endswith('.pdf') or 'print' in url_low or 'report' in url_low:
+                        body = resp.body()
+                        if body and body[:4] == b'%PDF':
+                            cd = resp.headers.get('content-disposition') or ''
+                            if not captured_track[0]:
+                                captured_track[0] = extract_track(cd) or extract_track(resp.url)
+                            with open(pdf_temp_path, 'wb') as f_pdf:
+                                f_pdf.write(body)
+                            pdf_saved[0] = True
+                            print('-> PDF перехвачен из ответа сервера!')
+                except Exception:
+                    pass
+
+            def handle_download(download):
+                if pdf_saved[0]:
+                    return
+                try:
+                    if not captured_track[0]:
+                        captured_track[0] = extract_track(download.suggested_filename or '')
+                    download.save_as(pdf_temp_path)
+                    pdf_saved[0] = True
+                    print('-> PDF перехвачен через скачивание!')
+                except Exception:
+                    pass
+
+            def attach_listeners(p_obj):
+                p_obj.on('response', handle_response)
+                p_obj.on('download', handle_download)
+
+            attach_listeners(page)
+            context.on('page', attach_listeners)
+
+            print_btn = page.get_by_role('button', name='Печать', exact=True).first
+            for p_try in range(2):
+                try:
+                    print_btn.scroll_into_view_if_needed()
+                    print_btn.wait_for(state='visible', timeout=10000)
+                    page.wait_for_timeout(500)
+                    if p_try == 0:
+                        print_btn.click(timeout=5000)
+                    else:
+                        print_btn.click(force=True, timeout=5000)
                 except Exception:
                     try:
-                        route.continue_()
+                        page.locator("button:has-text('Печать'), input[value='Печать']").first.click(force=True, timeout=5000)
                     except Exception:
                         pass
 
-            context.route('**/*', intercept_pdf)
-
-            pdf_temp_path = os.path.join(tempfile.gettempdir(), f'major_{track_num or "doc"}_{int(time.time())}.pdf')
-            printed = False
-
-            try:
-                page.get_by_role('button', name='Печать', exact=True).click()
-            except Exception:
-                pass
-
-            # Ждём до 15 секунд, пока сервер отдаст %PDF
-            for _ in range(30):
-                if pdf_captured:
+                for _ in range(24):
+                    if pdf_saved[0]:
+                        break
+                    page.wait_for_timeout(500)
+                if pdf_saved[0]:
                     break
-                page.wait_for_timeout(500)
 
-            try:
-                context.unroute('**/*', intercept_pdf)
-            except Exception:
-                pass
-
-            if pdf_captured:
-                pdf_bytes, pdf_url, pdf_cd = pdf_captured[0]
-                if not track_num:
-                    track_num = extract_track(pdf_cd) or extract_track(pdf_url)
-                with open(pdf_temp_path, 'wb') as f_pdf:
-                    f_pdf.write(pdf_bytes)
-                printed = print_pdf_silent(pdf_temp_path)
-            else:
-                # Резервный способ: проверяем все открытые вкладки (включая текущую)
-                page.wait_for_timeout(1500)
+            # Резерв: если PDF открылся в новой вкладке, скачиваем его по URL этой вкладки
+            if not pdf_saved[0]:
                 for p_tab in context.pages:
+                    if p_tab == page:
+                        continue
+                    try:
+                        p_tab.wait_for_load_state('load', timeout=8000)
+                    except Exception:
+                        pass
                     tab_url = p_tab.url
-                    if not track_num:
-                        track_num = extract_track(tab_url)
+                    if not captured_track[0]:
+                        captured_track[0] = extract_track(tab_url)
                     try:
                         resp = context.request.get(tab_url)
                         if resp.ok and resp.body()[:4] == b'%PDF':
                             with open(pdf_temp_path, 'wb') as f_pdf:
                                 f_pdf.write(resp.body())
-                            printed = print_pdf_silent(pdf_temp_path)
+                            pdf_saved[0] = True
+                            print('-> PDF загружен напрямую из открытой вкладки!')
                             break
                     except Exception:
                         pass
 
-            save_track_and_history(track_num or 'БЕЗ_ТРЕКА')
+            final_track = captured_track[0] or track_num or 'БЕЗ_ТРЕКА'
+            save_track_and_history(final_track)
+
+            printed = False
+            if pdf_saved[0] and os.path.exists(pdf_temp_path):
+                printed = print_pdf_silent(pdf_temp_path)
 
             if printed:
                 print('ГОТОВО! Трек записан, накладная отправлена на печать через SumatraPDF.')
