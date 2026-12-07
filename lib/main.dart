@@ -1504,6 +1504,7 @@ import os
 import re
 import json
 import time
+import base64
 import datetime
 import tempfile
 import subprocess
@@ -1767,7 +1768,6 @@ def main():
                 except Exception as e_click:
                     print(f'   [клик не сработал]: {e_click}')
 
-                # Ждём до 8 секунд, пока сервер сохранит накладную и присвоит номер
                 for _ in range(16):
                     page.wait_for_timeout(500)
                     try:
@@ -1795,28 +1795,53 @@ def main():
                 except Exception:
                     pass
 
-            # 8. Лёгкий перехват PDF (response + download во всех вкладках) и печать
-            print('-> Нажимаю Печать и ловлю PDF...')
+            # 8. Трёхслойный перехват PDF (route по регексу + response URL + DOM iframe/embed) и печать
+            print('-> Нажимаю Печать и перехватываю PDF для SumatraPDF...')
             pdf_temp_path = os.path.join(tempfile.gettempdir(), f'major_{track_num or "doc"}_{int(time.time())}.pdf')
             pdf_saved = [False]
             captured_track = [track_num]
+            pdf_candidate_urls = []
 
-            def handle_response(resp):
-                if pdf_saved[0]:
-                    return
+            pdf_url_pattern = re.compile(r'.*(pdf|report|print|invoice|viewer|handler|ashx).*', re.I)
+
+            def intercept_pdf_route(route):
                 try:
+                    resp = route.fetch()
                     ct = (resp.headers.get('content-type') or '').lower()
-                    url_low = (resp.url or '').lower()
-                    if 'pdf' in ct or url_low.endswith('.pdf') or 'print' in url_low or 'report' in url_low:
-                        body = resp.body()
-                        if body and body[:4] == b'%PDF':
-                            cd = resp.headers.get('content-disposition') or ''
+                    cd = (resp.headers.get('content-disposition') or '').lower()
+                    body = resp.body()
+                    if not pdf_saved[0] and body and (body[:4] == b'%PDF' or 'application/pdf' in ct or '.pdf' in cd):
+                        if body[:4] == b'%PDF':
                             if not captured_track[0]:
-                                captured_track[0] = extract_track(cd) or extract_track(resp.url)
+                                captured_track[0] = extract_track(cd) or extract_track(route.request.url)
                             with open(pdf_temp_path, 'wb') as f_pdf:
                                 f_pdf.write(body)
                             pdf_saved[0] = True
-                            print('-> PDF перехвачен из ответа сервера!')
+                            print('-> PDF перехвачен напрямую из сети!')
+                    route.fulfill(response=resp)
+                except Exception:
+                    try:
+                        route.continue_()
+                    except Exception:
+                        pass
+
+            def handle_response(resp):
+                try:
+                    ct = (resp.headers.get('content-type') or '').lower()
+                    cd = (resp.headers.get('content-disposition') or '').lower()
+                    url_low = (resp.url or '').lower()
+                    if 'pdf' in ct or 'pdf' in cd or url_low.endswith('.pdf'):
+                        if resp.url and resp.url not in pdf_candidate_urls:
+                            pdf_candidate_urls.append(resp.url)
+                        if not pdf_saved[0]:
+                            body = resp.body()
+                            if body and body[:4] == b'%PDF':
+                                if not captured_track[0]:
+                                    captured_track[0] = extract_track(cd) or extract_track(resp.url)
+                                with open(pdf_temp_path, 'wb') as f_pdf:
+                                    f_pdf.write(body)
+                                pdf_saved[0] = True
+                                print('-> PDF перехвачен из response!')
                 except Exception:
                     pass
 
@@ -1836,6 +1861,7 @@ def main():
                 p_obj.on('response', handle_response)
                 p_obj.on('download', handle_download)
 
+            context.route(pdf_url_pattern, intercept_pdf_route)
             attach_listeners(page)
             context.on('page', attach_listeners)
 
@@ -1844,7 +1870,7 @@ def main():
                 try:
                     print_btn.scroll_into_view_if_needed()
                     print_btn.wait_for(state='visible', timeout=10000)
-                    page.wait_for_timeout(500)
+                    page.wait_for_timeout(400)
                     if p_try == 0:
                         print_btn.click(timeout=5000)
                     else:
@@ -1855,35 +1881,77 @@ def main():
                     except Exception:
                         pass
 
-                for _ in range(24):
+                for _ in range(20):
                     if pdf_saved[0]:
                         break
                     page.wait_for_timeout(500)
                 if pdf_saved[0]:
                     break
 
-            # Резерв: если PDF открылся в новой вкладке, скачиваем его по URL этой вкладки
+            try:
+                context.unroute(pdf_url_pattern, intercept_pdf_route)
+            except Exception:
+                pass
+
+            # Резерв: сканируем iframe / embed / object на ВСЕХ вкладках (включая текущую InvoiceReportViewerN.aspx)
             if not pdf_saved[0]:
+                page.wait_for_timeout(1500)
                 for p_tab in context.pages:
-                    if p_tab == page:
-                        continue
                     try:
-                        p_tab.wait_for_load_state('load', timeout=8000)
+                        dom_urls = p_tab.evaluate("""() => {
+                            const res = [];
+                            document.querySelectorAll('iframe, embed, object').forEach(el => {
+                                const u = el.getAttribute('src') || el.getAttribute('data');
+                                if (u) {
+                                    try { res.push(new URL(u, window.location.href).href); } catch (e) {}
+                                }
+                            });
+                            return res;
+                        }""")
+                        for u in (dom_urls or []):
+                            if u not in pdf_candidate_urls:
+                                pdf_candidate_urls.append(u)
                     except Exception:
                         pass
-                    tab_url = p_tab.url
+                    if p_tab.url and p_tab.url not in pdf_candidate_urls:
+                        pdf_candidate_urls.append(p_tab.url)
+
+                for u in pdf_candidate_urls:
+                    if pdf_saved[0]:
+                        break
                     if not captured_track[0]:
-                        captured_track[0] = extract_track(tab_url)
-                    try:
-                        resp = context.request.get(tab_url)
-                        if resp.ok and resp.body()[:4] == b'%PDF':
-                            with open(pdf_temp_path, 'wb') as f_pdf:
-                                f_pdf.write(resp.body())
-                            pdf_saved[0] = True
-                            print('-> PDF загружен напрямую из открытой вкладки!')
-                            break
-                    except Exception:
-                        pass
+                        captured_track[0] = extract_track(u)
+                    if u.startswith('blob:'):
+                        for p_tab in context.pages:
+                            try:
+                                b64_data = p_tab.evaluate("""async (blobUrl) => {
+                                    const r = await fetch(blobUrl);
+                                    const buf = await r.arrayBuffer();
+                                    let bin = '';
+                                    const bytes = new Uint8Array(buf);
+                                    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+                                    return btoa(bin);
+                                }""", u)
+                                raw = base64.b64decode(b64_data)
+                                if raw[:4] == b'%PDF':
+                                    with open(pdf_temp_path, 'wb') as f_pdf:
+                                        f_pdf.write(raw)
+                                    pdf_saved[0] = True
+                                    print('-> PDF выгружен из blob-ссылки!')
+                                    break
+                            except Exception:
+                                pass
+                    else:
+                        try:
+                            resp = context.request.get(u)
+                            if resp.ok and resp.body()[:4] == b'%PDF':
+                                with open(pdf_temp_path, 'wb') as f_pdf:
+                                    f_pdf.write(resp.body())
+                                pdf_saved[0] = True
+                                print('-> PDF скачан напрямую по URL просмотрщика!')
+                                break
+                        except Exception:
+                            pass
 
             final_track = captured_track[0] or track_num or 'БЕЗ_ТРЕКА'
             save_track_and_history(final_track)
