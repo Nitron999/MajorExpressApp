@@ -151,6 +151,8 @@ class _MajorWorkspaceScreenState extends State<MajorWorkspaceScreen> {
   // Переключатели компаний внутри вкладок «Треки» и «История» (false = Электроконнект, true = Печатные платы)
   bool _tracksIsPlaty = false;
   bool _historyIsPlaty = false;
+  // Защита от случайного удаления фирм в справочнике (по умолчанию выключено)
+  bool _deleteMode = false;
 
   bool _sumatraFound = false;
   Timer? _watcherTimer;
@@ -861,6 +863,7 @@ class _MajorWorkspaceScreenState extends State<MajorWorkspaceScreen> {
     'ООО "ПИКАСО 3Д"',
     'ООО "Модульная электроника"',
     'ООО МНПП «АНТРАКС»',
+    'АО "Ирбис"',
     'ПАО "Ирбис"',
     'ООО "НПП Ирвис"',
     'ООО "Тепличная автоматика"',
@@ -1427,6 +1430,37 @@ class _MajorWorkspaceScreenState extends State<MajorWorkspaceScreen> {
     final file = await _getFirmsFile(isPlaty: isPlaty);
     await file.writeAsString(list.join('\n'), encoding: utf8);
     setState(() {});
+    _showSnackbar('«$firmName» удалена из справочника');
+  }
+
+  Future<void> _confirmRemoveFirm({
+    required bool isPlaty,
+    required String firmName,
+  }) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Удалить фирму из справочника?'),
+        content: Text('Точно удалить «$firmName»?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Отмена'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.redAccent,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Удалить'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) {
+      await _removeFirmFromDictionary(isPlaty: isPlaty, firmName: firmName);
+    }
   }
 
   Future<void> _openFirmsTxtInNotepad({required bool isPlaty}) async {
@@ -1666,7 +1700,7 @@ def main():
                     page.keyboard.press('Enter')
             page.wait_for_timeout(1000)
 
-            # 2. ПОЛУЧАТЕЛЬ
+            # 2. ПОЛУЧАТЕЛЬ (строгий выбор точного совпадения, чтобы АО "Ирбис" не путался с ПАО "Ирбис")
             print(f'-> Вбиваю получателя: {FIRM_NAME}...')
             consignee_inp = page.locator('#ctl00_MainPlaceHolder_o_cc_ddlConsignee_I')
             consignee_inp.click()
@@ -1674,11 +1708,36 @@ def main():
             consignee_inp.press('Backspace')
             consignee_inp.fill(FIRM_NAME)
             page.wait_for_timeout(1800)
+
             dropdown_consignee = page.locator("[id*='ctl00_MainPlaceHolder_o_cc_ddlConsignee_DDD']")
+            target_norm = re.sub(r'\\s+', ' ', FIRM_NAME).strip().lower()
+            picked_consignee = False
             try:
-                dropdown_consignee.locator('tr').filter(has_text=FIRM_NAME).first.click(timeout=3000)
+                cells = dropdown_consignee.locator("td[id*='_LBI']:visible, td.dxeListBoxItem:visible")
+                if cells.count() == 0:
+                    cells = dropdown_consignee.locator('td:visible')
+                exact_idx = -1
+                starts_idx = -1
+                contains_idx = -1
+                for i in range(cells.count()):
+                    raw_txt = (cells.nth(i).inner_text() or '').strip()
+                    if not raw_txt or '\\n' in raw_txt:
+                        continue
+                    norm_txt = re.sub(r'\\s+', ' ', raw_txt).strip().lower()
+                    if norm_txt == target_norm:
+                        exact_idx = i
+                        break
+                    if starts_idx == -1 and norm_txt.startswith(target_norm):
+                        starts_idx = i
+                    if contains_idx == -1 and target_norm in norm_txt:
+                        contains_idx = i
+                best_idx = exact_idx if exact_idx != -1 else (starts_idx if starts_idx != -1 else contains_idx)
+                if best_idx != -1:
+                    cells.nth(best_idx).click(timeout=4000)
+                    picked_consignee = True
             except Exception:
-                page.keyboard.press('ArrowDown')
+                pass
+            if not picked_consignee:
                 page.keyboard.press('Enter')
             page.wait_for_timeout(1000)
 
@@ -2638,7 +2697,9 @@ if __name__ == '__main__':
               decoration: BoxDecoration(
                 color: _cardBg,
                 borderRadius: BorderRadius.circular(16),
-                border: Border.all(color: _borderCol),
+                border: Border.all(
+                  color: _deleteMode ? Colors.redAccent.withOpacity(0.6) : _borderCol,
+                ),
               ),
               child: Column(
                 children: [
@@ -2657,6 +2718,20 @@ if __name__ == '__main__':
                         ),
                       ),
                       IconButton(
+                        icon: Icon(
+                          _deleteMode
+                              ? Icons.delete_rounded
+                              : Icons.delete_outline_rounded,
+                          size: 20,
+                          color: _deleteMode ? Colors.redAccent : null,
+                        ),
+                        tooltip: _deleteMode
+                            ? 'Выключить режим удаления'
+                            : 'Включить режим удаления фирм',
+                        onPressed: () =>
+                            setState(() => _deleteMode = !_deleteMode),
+                      ),
+                      IconButton(
                         icon: const Icon(Icons.edit_note_rounded, size: 20),
                         tooltip: 'Открыть файл базы в Блокноте',
                         onPressed: () =>
@@ -2670,6 +2745,27 @@ if __name__ == '__main__':
                       ),
                     ],
                   ),
+                  if (_deleteMode)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 6),
+                      child: Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 10, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: Colors.redAccent.withOpacity(0.14),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: const Text(
+                          'Режим удаления включён (с подтверждением)',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: Colors.redAccent,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ),
                   const SizedBox(height: 10),
                   TextField(
                     controller: searchCtrl,
@@ -2721,14 +2817,17 @@ if __name__ == '__main__':
                           title: Text(name,
                               style: const TextStyle(fontSize: 13)),
                           onTap: () => setState(() => firmCtrl.text = name),
-                          trailing: IconButton(
-                            icon: Icon(Icons.close,
-                                size: 14, color: _subtleText),
-                            onPressed: () => _removeFirmFromDictionary(
-                              isPlaty: isPlaty,
-                              firmName: name,
-                            ),
-                          ),
+                          trailing: _deleteMode
+                              ? IconButton(
+                                  icon: const Icon(Icons.delete_forever_rounded,
+                                      size: 18, color: Colors.redAccent),
+                                  tooltip: 'Удалить фирму',
+                                  onPressed: () => _confirmRemoveFirm(
+                                    isPlaty: isPlaty,
+                                    firmName: name,
+                                  ),
+                                )
+                              : null,
                         );
                       },
                     ),
